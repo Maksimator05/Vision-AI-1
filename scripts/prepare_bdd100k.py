@@ -17,7 +17,6 @@ BDD_IMAGES_ROOT = PROJECT_ROOT / "data" / "bdd100k" / "bdd100k" / "images" / "10
 
 # Выходная папка
 OUT_DIR = PROJECT_ROOT / "data" / "bdd100k_subset"
-
 # Целевые классы
 TARGET_CLASSES = {"pedestrian", "rider", "car"}
 CLASS_TO_IDX = {c: i for i, c in enumerate(sorted(TARGET_CLASSES))}
