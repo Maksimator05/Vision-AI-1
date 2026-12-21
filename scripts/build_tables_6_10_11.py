@@ -17,8 +17,8 @@ def sha(p):
         for ch in iter(lambda: f.read(1 << 20), b""): h.update(ch)
     return h.hexdigest()
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--run-stage7", action="store_true"); a = ap.parse_args(); R = s7.REPO_ROOT / "results_v2"
-    if a.run_stage7: subprocess.run([sys.executable, str(__import__("pathlib").Path(__file__).resolve().parent / "stage7_bootstrap_v3.py")], check=True)
+    ap = argparse.ArgumentParser(); ap.add_argument("--run-stage7", action="store_true"); ap.add_argument("--stage7-args", default=""); a = ap.parse_args(); R = s7.REPO_ROOT / "results_v2"
+    if a.run_stage7: subprocess.run([sys.executable, str(__import__("pathlib").Path(__file__).resolve().parent / "stage7_bootstrap_v3.py")] + a.stage7_args.split(), check=True)
     out = ["# Таблицы 6, 10, 11 (построены из сохранённых детекций, покадровых счётчиков и результатов stage7_bootstrap_v3.py)", f"Сформировано {datetime.now().isoformat(timespec='seconds')}", ""]
     bp = pd.read_csv(R / "stage7" / "bootstrap_point_ci.csv"); out += ["## Таблица 6", "", "| выборка | p | mAP50 (среднее ± std по seed) | ДИ mAP50 | Recall pedestrian | AP50 pedestrian | AP50 car |", "|---|---|---|---|---|---|---|"]
     for split, lab in (("test", "M_исх"), ("val", "M_исх_val")):
@@ -34,16 +34,22 @@ def main():
     for r in dl.itertuples(index=False): out.append(f"| {r[0]} | {r[1]} | {r[2]:.2f} | [{r[3]:.2f}; {r[4]:.2f}] | {r[5]:.2f} | [{r[6]:.2f}; {r[7]:.2f}] | {'да' if r[8] else 'нет'} |")
     sv = pd.read_csv(R / "stage7" / "selection_val.csv"); out += ["", "## Таблица 11 (выбор p на val)", "", "| p | ΔM_исх (val), п.п. | нижняя граница | допустим | M_rob (val) | неотличим от лучшего | M_rob(лучший) − M_rob(p), п.п. [ДИ] |", "|---|---|---|---|---|---|---|"]
     for r in sv.itertuples(index=False): out.append(f"| {r[0]} | {r[1]:.2f} | {r[2]:.2f} | {'да' if r[3] else 'нет'} | {r[4]:.4f} | {'да' if r[5] else 'нет'} | {r[6]:+.2f} [{r[7]:+.2f}; {r[8]:+.2f}] |")
+    WS = {}
+    wf = R / "weights_sha256.csv"
+    if wf.exists(): WS = dict(zip(pd.read_csv(wf)["run"], pd.read_csv(wf)["sha256"]))
     prov = []
     for p in s7.P_VALUES:
         for sd in s7.SEEDS:
-            run = f"p{p}_seed{sd}"; bpth = s7.REPO_ROOT / "runs_v2" / run / "weights" / "best.pt"; wsha = sha(bpth); wm = bpth.stat().st_mtime
+            run = f"p{p}_seed{sd}"; bpth = s7.REPO_ROOT / "runs_v2" / run / "weights" / "best.pt"
+            if bpth.exists(): wsha = sha(bpth); wm = bpth.stat().st_mtime
+            else:                                                    # режим комплекта: веса не входят, контрольная сумма — из weights_sha256.csv
+                wsha = WS.get(run, ""); wm = None
             for tr in TR:
                 for kind in ("dets", "per_image"):
                     f = s7.EVAL_ROOT / kind / run / f"{tr}.csv"
                     if f.exists(): prov.append({"run": run, "track": tr, "kind": kind, "checkpoint_sha256": wsha, "export_sha256": sha(f), "export_mtime": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
-                                                "checkpoint_mtime": datetime.fromtimestamp(wm).isoformat(timespec="seconds"), "export_after_checkpoint": f.stat().st_mtime >= wm})
+                                                "checkpoint_mtime": (datetime.fromtimestamp(wm).isoformat(timespec="seconds") if wm else ""), "export_after_checkpoint": (f.stat().st_mtime >= wm) if wm else None})
     pv = pd.DataFrame(prov); pv.to_csv(R / "eval_provenance.csv", index=False, encoding="utf-8")
-    out += ["", f"## Происхождение экспортов", f"Файлов экспорта: {len(pv)}; созданы после соответствующего best.pt: {int(pv.export_after_checkpoint.sum())} из {len(pv)}. Таблица связи «checkpoint → экспорт»: results_v2/eval_provenance.csv."]
+    out += ["", f"## Происхождение экспортов", f"Файлов экспорта: {len(pv)}; созданы после соответствующего best.pt: {int(pv.export_after_checkpoint.fillna(False).astype(bool).sum())} из {len(pv)} (в режиме комплекта время best.pt недоступно, связь — по контрольной сумме из weights_sha256.csv). Таблица связи «checkpoint → экспорт»: results_v2/eval_provenance.csv."]
     (R / "tables_6_10_11.md").write_text("\n".join(out), encoding="utf-8"); print("\n".join(out[:16])); print("OK:", R / "tables_6_10_11.md")
 if __name__ == "__main__": main()

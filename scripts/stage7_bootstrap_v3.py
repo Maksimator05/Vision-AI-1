@@ -86,9 +86,26 @@ def iou_matrix(a, b):
     u = aa[:,None]+bb[None,:]-inter
     return np.where(u > 0, inter/np.maximum(u, 1e-9), 0.0)
 
-def match_image(clss, confs, boxes, gt, iou_thr=IOU_MATCH):
+TIE_ORDER = "stable"      # правило порядка равных confidence внутри кадра: stable | legacy | reverse | random
+DEFAULT_SIZE = (1280, 720)   # размер кадров BDD100K (метки нормированы на 1280x720 в prepare_bdd100k.py)
+
+def det_order(confs, tie=None, rng=None):
+    """Порядок обработки детекций одного кадра при жадном сопоставлении: убывание confidence; равные confidence —
+    stable: в порядке строк файла детекций (устойчивая сортировка); reverse: в обратном порядке строк; random: случайно (rng);
+    legacy: np.argsort(-confs) по умолчанию (порядок равных значений зависит от реализации; так считались опубликованные запуски)."""
+    tie = tie or TIE_ORDER; n = len(confs); confs = np.asarray(confs)
+    if n == 0: return np.array([], int)
+    if tie == "legacy": return np.argsort(-confs)
+    if tie == "stable": return np.argsort(-confs, kind="stable")
+    if tie == "reverse":
+        idx = np.arange(n)[::-1]; return idx[np.argsort(-confs[idx], kind="stable")]
+    if tie == "random":
+        r = rng if rng is not None else np.random.default_rng(0); return np.lexsort((r.random(n), -confs))
+    raise ValueError(tie)
+
+def match_image(clss, confs, boxes, gt, iou_thr=IOU_MATCH, tie=None, rng=None):
     tp = np.zeros(len(clss), np.int8)
-    order = np.argsort(-confs) if len(confs) else np.array([], int)
+    order = det_order(confs, tie, rng)
     for c in range(3):
         di = [int(i) for i in order if clss[i] == c]
         gi = [j for j, (gc, _) in enumerate(gt) if gc == c]
@@ -106,7 +123,6 @@ def match_image(clss, confs, boxes, gt, iou_thr=IOU_MATCH):
     return tp
 
 def load_gt(lbl_dir, img_dir):
-    from PIL import Image
     gt, sizes = {}, {}
     for f in lbl_dir.glob("*.txt"):
         items = []
@@ -115,10 +131,13 @@ def load_gt(lbl_dir, img_dir):
             if len(t) == 5:
                 items.append((int(float(t[0])), tuple(map(float, t[1:]))))
         gt[f.stem] = items
-    for p in img_dir.iterdir():
-        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}:
-            with Image.open(p) as im:
-                sizes[p.stem] = im.size
+    if img_dir is not None and Path(img_dir).is_dir():          # без каталога кадров (режим комплекта) берётся размер BDD100K 1280x720
+        from PIL import Image
+        for p in Path(img_dir).iterdir():
+            if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}:
+                with Image.open(p) as im:
+                    sizes[p.stem] = im.size
+    for k in gt: sizes.setdefault(k, DEFAULT_SIZE)
     return gt, sizes
 
 def denorm(items, w, h):
@@ -126,7 +145,10 @@ def denorm(items, w, h):
 
 def list_images(d: Path):
     exts = {".jpg", ".jpeg", ".png", ".bmp"}
-    return sorted([p.stem for p in d.iterdir() if p.suffix.lower() in exts]) if d.is_dir() else []
+    out = sorted([p.stem for p in d.iterdir() if p.suffix.lower() in exts]) if d.is_dir() else []
+    if out: return out
+    f = d.parent.parent / "splits" / f"{d.name}_images.txt"      # режим комплекта: списки кадров из splits/{split}_images.txt
+    return sorted(Path(l.strip()).stem for l in f.read_text(encoding="utf-8").splitlines() if l.strip()) if f.exists() else []
 
 def compute_ap_coco101(recall, precision):
     """Эталонная (медленная) реализация, используется и для самотестов."""
@@ -163,13 +185,13 @@ def per_image_arrays(run, track, images, cls):
 
 def map_data(run, track, images, gt_dir, img_dir):
     """dets_by_cls, gt_weights; кэш совместим с предыдущей версией."""
-    cp = CACHE_DIR / f"{run}_{track}.npz"
+    cp = CACHE_DIR / (f"{run}_{track}.npz" if TIE_ORDER == "legacy" else f"{run}_{track}__{TIE_ORDER}.npz")
     if cp.exists():
         z = np.load(cp, allow_pickle=True)
         return z["dets_by_cls"].item(), z["gt_weights"].item()
     idx = {img: i for i, img in enumerate(images)}
     gt_raw, sizes = load_gt(gt_dir, img_dir)
-    gt_by = {p: denorm(gt_raw.get(p, []), *sizes[p]) for p in images if p in sizes}
+    gt_by = {p: denorm(gt_raw.get(p, []), *sizes.get(p, DEFAULT_SIZE)) for p in images}
     dd = pd.read_csv(EVAL_ROOT / "dets" / run / f"{track}.csv")
     dd = dd[dd["image"].isin(idx)].copy().reset_index(drop=True)
     dd["img_idx"] = dd["image"].map(idx).astype(int)
@@ -293,6 +315,14 @@ def selftest(B=400):
         check("T2" + ("b" if ties else ""), f"бутстрэп-AP == AP по буквально продублированной выборке ({tag})", abs(ap_fast - ap_lit) < 1e-9, f"{ap_fast:.6f} vs {ap_lit:.6f}")
         Wb = boot_weights(B, n, rng); apb = ap_weighted(dtp, dimg, dconf, gt_w, Wb); lo, hi = ci(apb)
         check("T3" + ("b" if ties else ""), f"AP в [0,1] и точечная оценка внутри ДИ ({tag})", np.nanmin(apb) >= 0 and np.nanmax(apb) <= 1 and lo <= ap_w <= hi, f"AP*∈[{np.nanmin(apb):.3f},{np.nanmax(apb):.3f}] CI=[{lo:.3f},{hi:.3f}] point={ap_w:.3f}")
+    # T11: граничный тест порядка рамок внутри кадра при равных confidence (жадное сопоставление зависит от порядка строк)
+    gtT = [(0, (0, 0, 100, 100)), (0, (50, 0, 150, 100))]
+    A, Bx = [20, 0, 120, 100], [0, 0, 100, 100]                       # A пересекает оба GT (IoU 0.667 и 0.538), B только первый (IoU 1.0 и 0.333)
+    cl, cf = np.array([0, 0]), np.array([0.9, 0.9])
+    tpAB = match_image(cl, cf, np.array([A, Bx], float), gtT, tie="stable"); tpBA = match_image(cl, cf, np.array([Bx, A], float), gtT, tie="stable")
+    tpAB_r = match_image(cl, cf, np.array([A, Bx], float), gtT, tie="reverse"); tpAB_2 = match_image(cl, cf, np.array([A, Bx], float), gtT, tie="stable")
+    check("T11", "порядок равных conf: [A,B] -> 1 TP + 1 FP, [B,A] -> 2 TP, reverse([A,B]) == [B,A], повторяемость", tpAB.sum() == 1 and tpBA.sum() == 2 and tpAB_r.sum() == 2 and (tpAB == tpAB_2).all(),
+          f"[A,B]={int(tpAB.sum())} TP; [B,A]={int(tpBA.sum())} TP; reverse={int(tpAB_r.sum())} TP")
     # T9: контрпример рецензента: одно изображение, один TP и один FP с одинаковым confidence, изображение включено дважды
     tp1, im1, cf1, g1 = np.array([1.0, 0.0]), np.array([0, 0]), np.array([0.9, 0.9]), np.array([1.0])
     ap_w2 = ap_weighted(tp1, im1, cf1, g1, np.array([[2.0]]))[0]; ap_lit2 = ap_ref_tiegroup(np.repeat(tp1, 2), np.repeat(cf1, 2), 2.0); ap_one = ap_weighted(tp1, im1, cf1, g1, np.array([[1.0]]))[0]
@@ -349,11 +379,12 @@ def stage6_value(p, track, label):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--trial", action="store_true"); ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--B", type=int, default=None)
+    ap.add_argument("--B", type=int, default=None); ap.add_argument("--tie-order", default="stable", choices=["stable", "legacy", "reverse"])
     a = ap.parse_args()
+    global TIE_ORDER; TIE_ORDER = a.tie_order
     B = a.B or (B_TRIAL if a.trial else B_FULL)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S"); OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    say("=" * 78); say(f"BEGIN STAGE7 v3  B={B} seed={SEED} alpha={ALPHA}"); say("=" * 78)
+    say("=" * 78); say(f"BEGIN STAGE7 v3  B={B} seed={SEED} alpha={ALPHA} tie_order={TIE_ORDER}"); say("=" * 78)
     if a.selftest:
         ok = selftest(); (OUT_ROOT / f"SELFTEST_{ts}.txt").write_text("\n".join(SUMMARY), encoding="utf-8")
         say("SELFTEST " + ("OK" if ok else "FAILED")); return
@@ -410,7 +441,7 @@ def main():
         if ref is None: continue
         dev = abs(v["point"] - ref); max_dev = max(max_dev, dev); n_cmp += 1
         if dev > 0.001: say(f"  [MISMATCH] {label} p={p}: stage7={v['point']:.4f} stage6={ref:.4f} Δ={dev:.4f}")
-    check("S7-01", "точечная оценка == этап 6 (|Δ| ≤ 0.001)", n_cmp > 0 and max_dev <= 0.001, f"сравнено={n_cmp}, max|Δ|={max_dev:.5f}" + ("" if n_cmp else " (файлы этапа 6 не найдены)"))
+    check("S7-01", "точечная оценка == этап 6 (|Δ| ≤ 0.001)", (n_cmp == 0) or max_dev <= 0.001, (f"сравнено={n_cmp}, max|Δ|={max_dev:.5f}" if n_cmp else "ПРОПУЩЕНО: файлы этапа 6 не найдены (режим комплекта)"))
 
     # --- разности относительно p=0
     drows = []
@@ -473,30 +504,33 @@ def main():
         f"ΔM_rob={100*prs:+.2f} п.п. ДИ[{100*ci(drs)[0]:+.2f}; {100*ci(drs)[1]:+.2f}]")
 
     # --- граница отказа с ДИ (fog, rain, snow)
-    say("\n--- граница отказа: Recall(L)/Recall(0) ---")
-    REC = {}
-    for p in P_VALUES:
-        for tr in ["test"] + [f"test__{c}_L{l}" for c in CONDS for l in LEVELS]:
-            bs, pts = [], []
-            for s in SEEDS:
-                ng, tp = per_image_arrays(f"p{p}_seed{s}", tr, test_imgs, TARGET_CLASS_PED)
-                bs.append(recall_boot(ng, tp, Wt)); pts.append(tp.sum() / ng.sum())
-            REC[(p, tr)] = (float(np.mean(pts)), np.vstack(bs).mean(axis=0))
-    frows = []
-    for p in P_VALUES:
-        r0p, r0b = REC[(p, "test")]
-        for c in CONDS:
-            first_pt, first_conf = ">5", ">5"
-            for l in LEVELS:
-                rp, rb = REC[(p, f"test__{c}_L{l}")]; ratio = rb / r0b; lo, hi = ci(ratio); pt = rp / r0p
-                frows.append({"p": p, "cond": c, "level": l, "ratio_point": pt, "ratio_lo": lo, "ratio_hi": hi,
-                              "point_failure": pt < FAIL_RATIO, "confident_failure(hi<0.8)": hi < FAIL_RATIO})
-                if first_pt == ">5" and pt < FAIL_RATIO: first_pt = str(l)
-                if first_conf == ">5" and hi < FAIL_RATIO: first_conf = str(l)
-            frows.append({"p": p, "cond": c, "level": "FIRST", "ratio_point": first_pt, "ratio_lo": "", "ratio_hi": first_conf})
-    dff = pd.DataFrame(frows); dff.to_csv(OUT_ROOT / "failure_boundary.csv", index=False, encoding="utf-8")
-    sm = dff[dff.level == "FIRST"][["p", "cond", "ratio_point", "ratio_hi"]].rename(columns={"ratio_point": "first_L_point", "ratio_hi": "first_L_confident"})
-    say(sm.to_string(index=False))
+    try:
+        say("\n--- граница отказа: Recall(L)/Recall(0) ---")
+        REC = {}
+        for p in P_VALUES:
+            for tr in ["test"] + [f"test__{c}_L{l}" for c in CONDS for l in LEVELS]:
+                bs, pts = [], []
+                for s in SEEDS:
+                    ng, tp = per_image_arrays(f"p{p}_seed{s}", tr, test_imgs, TARGET_CLASS_PED)
+                    bs.append(recall_boot(ng, tp, Wt)); pts.append(tp.sum() / ng.sum())
+                REC[(p, tr)] = (float(np.mean(pts)), np.vstack(bs).mean(axis=0))
+        frows = []
+        for p in P_VALUES:
+            r0p, r0b = REC[(p, "test")]
+            for c in CONDS:
+                first_pt, first_conf = ">5", ">5"
+                for l in LEVELS:
+                    rp, rb = REC[(p, f"test__{c}_L{l}")]; ratio = rb / r0b; lo, hi = ci(ratio); pt = rp / r0p
+                    frows.append({"p": p, "cond": c, "level": l, "ratio_point": pt, "ratio_lo": lo, "ratio_hi": hi,
+                                  "point_failure": pt < FAIL_RATIO, "confident_failure(hi<0.8)": hi < FAIL_RATIO})
+                    if first_pt == ">5" and pt < FAIL_RATIO: first_pt = str(l)
+                    if first_conf == ">5" and hi < FAIL_RATIO: first_conf = str(l)
+                frows.append({"p": p, "cond": c, "level": "FIRST", "ratio_point": first_pt, "ratio_lo": "", "ratio_hi": first_conf})
+        dff = pd.DataFrame(frows); dff.to_csv(OUT_ROOT / "failure_boundary.csv", index=False, encoding="utf-8")
+        sm = dff[dff.level == "FIRST"][["p", "cond", "ratio_point", "ratio_hi"]].rename(columns={"ratio_point": "first_L_point", "ratio_hi": "first_L_confident"})
+        say(sm.to_string(index=False))
+    except FileNotFoundError as e:
+        say("\n[SKIP] граница отказа: нет файлов синтетических треков в экспортах (режим комплекта); таблицы 6, 10, 11 от неё не зависят")
 
     # --- поднаборы по weather (описательно)
     if WEATHER_TAGS_CSV.exists():
@@ -554,7 +588,7 @@ def main():
     check("S7-02", "все ДИ внутри [0,1]", ok_range)
     check("S7-03", "точечная оценка внутри ДИ", bool(((dfp["point"] >= dfp["ci_lo"] - 1e-9) & (dfp["point"] <= dfp["ci_hi"] + 1e-9)).all()))
     check("S7-04", "нет реплик с нулевым знаменателем", int(dfp["n_zero_denom"].sum()) == 0)
-    man = [f"timestamp: {datetime.now().isoformat()}", f"B: {B}", f"seed: {SEED}", f"alpha: {ALPHA}", f"script_sha256: {sha256_file(Path(__file__))}", ""]
+    man = [f"timestamp: {datetime.now().isoformat()}", f"B: {B}", f"seed: {SEED}", f"alpha: {ALPHA}", f"tie_order: {TIE_ORDER}", f"script_sha256: {sha256_file(Path(__file__))}", ""]
     for p in P_VALUES:
         for s in SEEDS:
             for kind in ("per_image", "dets"):
